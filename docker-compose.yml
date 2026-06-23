@@ -1,0 +1,221 @@
+
+
+services:
+  # ─────────────────────────────────────────────
+  # PostgreSQL + TimescaleDB
+  # ─────────────────────────────────────────────
+  postgres:
+    image: timescale/timescaledb:latest-pg15
+    container_name: regressguard_postgres
+    environment:
+      POSTGRES_DB: regressguard
+      POSTGRES_USER: rg_user
+      POSTGRES_PASSWORD: rg_secret
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./backend/migrations/init_schema.sql:/docker-entrypoint-initdb.d/init_schema.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rg_user -d regressguard"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─────────────────────────────────────────────
+  # Redpanda (Kafka-compatible, lightweight)
+  # ─────────────────────────────────────────────
+  redpanda:
+    image: redpandadata/redpanda:latest
+    container_name: regressguard_redpanda
+    command:
+      - redpanda
+      - start
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
+      - --pandaproxy-addr internal://0.0.0.0:8082,external://0.0.0.0:18082
+      - --advertise-pandaproxy-addr internal://redpanda:8082,external://localhost:18082
+      - --schema-registry-addr internal://0.0.0.0:8081,external://0.0.0.0:18081
+      - --rpc-addr redpanda:33145
+      - --advertise-rpc-addr redpanda:33145
+      - --mode dev-container
+      - --smp 1
+      - --default-log-level=warn
+    ports:
+      - "18081:18081"
+      - "18082:18082"
+      - "19092:19092"
+      - "9092:9092"
+    volumes:
+      - redpanda_data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  redpanda-console:
+    image: redpandadata/console:latest
+    container_name: regressguard_redpanda_console
+    environment:
+      CONFIG_FILEPATH: /tmp/config.yml
+    volumes:
+      - type: bind
+        source: ./docker/redpanda-console-config.yml
+        target: /tmp/config.yml
+    ports:
+      - "8080:8080"
+    depends_on:
+      - redpanda
+
+  # ─────────────────────────────────────────────
+  # Redis (Celery broker + cache)
+  # ─────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: regressguard_redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─────────────────────────────────────────────
+  # Qdrant (Vector DB)
+  # ─────────────────────────────────────────────
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: regressguard_qdrant
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    restart: unless-stopped
+
+  # ─────────────────────────────────────────────
+  # FastAPI Backend
+  # ─────────────────────────────────────────────
+  api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: regressguard_api
+    env_file: .env
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://rg_user:rg_secret@postgres:5432/regressguard
+      - DATABASE_URL_SYNC=postgresql://rg_user:rg_secret@postgres:5432/regressguard
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://redis:6379/2
+      - KAFKA_BOOTSTRAP_SERVERS=redpanda:9092
+      - QDRANT_HOST=qdrant
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+    volumes:
+      - ./backend:/app/backend
+    command: uvicorn backend.app.main:app --host 0.0.0.0 --port 8000 --reload
+
+  # ─────────────────────────────────────────────
+  # Celery Worker
+  # ─────────────────────────────────────────────
+  celery_worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: regressguard_celery
+    env_file: .env
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://rg_user:rg_secret@postgres:5432/regressguard
+      - DATABASE_URL_SYNC=postgresql://rg_user:rg_secret@postgres:5432/regressguard
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://redis:6379/2
+      - KAFKA_BOOTSTRAP_SERVERS=redpanda:9092
+      - QDRANT_HOST=qdrant
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./backend:/app/backend
+    command: celery -A backend.app.workers.celery_app worker --loglevel=info --concurrency=4
+
+  # ─────────────────────────────────────────────
+  # Celery Beat (Scheduler)
+  # ─────────────────────────────────────────────
+  celery_beat:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: regressguard_celery_beat
+    env_file: .env
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://redis:6379/2
+    depends_on:
+      - redis
+    volumes:
+      - ./backend:/app/backend
+    command: celery -A backend.app.workers.celery_app beat --loglevel=info
+
+  # ─────────────────────────────────────────────
+  # Kafka Consumer (Telemetry Processor)
+  # ─────────────────────────────────────────────
+  telemetry_consumer:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: regressguard_telemetry
+    env_file: .env
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://rg_user:rg_secret@postgres:5432/regressguard
+      - DATABASE_URL_SYNC=postgresql://rg_user:rg_secret@postgres:5432/regressguard
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://redis:6379/2
+      - KAFKA_BOOTSTRAP_SERVERS=redpanda:9092
+      - QDRANT_HOST=qdrant
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./backend:/app/backend
+    command: python -m backend.app.services.kafka_consumer
+
+  # ─────────────────────────────────────────────
+  # React Frontend
+  # ─────────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.dev
+    container_name: regressguard_frontend
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    environment:
+      - VITE_API_URL=http://localhost:8000
+
+volumes:
+  pg_data:
+  redpanda_data:
+  redis_data:
+  qdrant_data:
