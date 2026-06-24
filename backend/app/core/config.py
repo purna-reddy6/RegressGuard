@@ -45,14 +45,15 @@ class Settings(BaseSettings):
     QDRANT_COLLECTION_EMBEDDINGS: str = "rg_embeddings"
 
     # LLM Providers
-    OPENAI_API_KEY: str = ""
+    GEMINI_API_KEY: str = ""
+    GEMINI_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
     ANTHROPIC_API_KEY: str = ""
     OLLAMA_BASE_URL: str = "http://localhost:11434"
 
-    DEFAULT_JUDGE_PROVIDER: str = "openai"
-    DEFAULT_JUDGE_MODEL: str = "gpt-4o-mini"
-    EMBEDDING_MODEL: str = "text-embedding-3-small"
-    EMBEDDING_DIMENSION: int = 1536
+    DEFAULT_JUDGE_PROVIDER: str = "gemini"
+    DEFAULT_JUDGE_MODEL: str = "gemini-2.0-flash"
+    EMBEDDING_MODEL: str = "text-embedding-004"
+    EMBEDDING_DIMENSION: int = 768
 
     # Evaluation
     MAX_EVALUATION_CONCURRENCY: int = 4

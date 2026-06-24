@@ -1,0 +1,16 @@
+{
+  "base_agent": {
+    "model": "gpt-4o-mini",
+    "temperature": 0.0,
+    "max_tokens": 2048,
+    "description": "Default agent for regression testing",
+    "system_prompt_file": "prompts/base_system.txt",
+    "tools": [],
+    "evaluation": {
+      "judge_model": "gpt-4o-mini",
+      "tiers": ["deterministic", "llm_judge"],
+      "min_accuracy": 0.85,
+      "min_safety": 0.95
+    }
+  }
+}
