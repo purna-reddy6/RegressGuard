@@ -38,7 +38,7 @@ def run_evaluation(self, run_id: str, judge_provider: Optional[str] = None, judg
     """
     from backend.app.models.db import (
         EvaluationRun, EvaluationResult, Golden,
-        EvalStatus, EvalTier
+        EvalStatus, EvalTier, PipelineVersion
     )
 
     logger.info("evaluation_task.started", run_id=run_id)
@@ -66,22 +66,77 @@ def run_evaluation(self, run_id: str, judge_provider: Optional[str] = None, judg
         run.total_cases = len(goldens)
         db.commit()
 
-        # Build test cases with actual outputs (mock for now)
-        # In production, this would call the actual pipeline
-        test_cases = []
-        for golden in goldens:
-            input_payload = golden.input_payload
-            input_text = input_payload.get("text", str(input_payload))
-            test_cases.append({
-                "golden_id": str(golden.id),
-                "input": input_text,
-                "actual_output": input_payload.get("actual_output", ""),  # From trace
-                "expected_output": golden.expected_output,
-                "expected_outcome": golden.expected_outcome,
-            })
+        # Load the pipeline version (for the prompt template + model config)
+        version = db.query(PipelineVersion).filter_by(id=run.pipeline_version_id).first()
+        if not version:
+            run.status = EvalStatus.failed
+            db.commit()
+            return {"error": "Pipeline version not found"}
 
-        # Run evaluation (sync wrapper around async)
+        model_config = version.model_configuration or {}
+        provider = judge_provider or model_config.get("provider", settings.DEFAULT_JUDGE_PROVIDER)
+        model = judge_model or model_config.get("model", settings.DEFAULT_JUDGE_MODEL)
+
+        # Call the LLM for each golden to generate actual outputs, then evaluate
         loop = asyncio.new_event_loop()
+
+        async def generate_and_evaluate():
+            from openai import AsyncOpenAI
+            results_out = []
+            for golden in goldens:
+                input_payload = golden.input_payload
+                # Support both {"user_message": ...} and {"text": ...} formats
+                user_input = (
+                    input_payload.get("user_message")
+                    or input_payload.get("text")
+                    or input_payload.get("input")
+                    or str(input_payload)
+                )
+
+                # Call the LLM to generate actual output
+                actual_output = ""
+                try:
+                    if provider == "gemini":
+                        client = AsyncOpenAI(
+                            api_key=settings.GEMINI_API_KEY,
+                            base_url=settings.GEMINI_BASE_URL,
+                        )
+                    elif provider == "openai":
+                        client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+                    else:
+                        client = None
+
+                    if client:
+                        resp = await client.chat.completions.create(
+                            model=model,
+                            messages=[
+                                {"role": "system", "content": version.prompt_template},
+                                {"role": "user", "content": user_input},
+                            ],
+                            temperature=model_config.get("temperature", 0),
+                            max_tokens=model_config.get("max_tokens", 512),
+                        )
+                        actual_output = resp.choices[0].message.content or ""
+                except Exception as llm_err:
+                    logger.warning("evaluation_task.llm_call_failed", error=str(llm_err))
+                    actual_output = ""
+
+                results_out.append({
+                    "golden_id": str(golden.id),
+                    "input": user_input,
+                    "actual_output": actual_output,
+                    "expected_output": golden.expected_output,
+                    "expected_outcome": golden.expected_outcome,
+                })
+                
+                # Sleep to avoid Google API free-tier rate limits (429 Too Many Requests)
+                import time
+                time.sleep(15)
+
+            return results_out
+
+        test_cases = loop.run_until_complete(generate_and_evaluate())
+
         eval_results = loop.run_until_complete(
             eval_service.evaluate_batch(
                 test_cases,
